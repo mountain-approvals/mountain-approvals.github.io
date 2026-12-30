@@ -3,5 +3,6 @@
   "repository": "mountain-approvals/mountain-approvals.github.io",
   "credentialId": "3j5o2vZZ1Np4Am_NaJ0fRxZmqhk",
   "check": "625e195fa82add722c90391b45435eefbcee24b76de2ea3790017fb1c122365a",
+  "scripts": "e90c0ba31a2d138e646dff872746ba147dedd1e04784d5dc90ee2a2912da10f6",
   "roles": { "ops/db/roles.sql": "9aa2cdbfc55f784559453179d5e4255f8d4b304304b6c9e1332d5accfeeace11", "ops/db/roles-and-grants.sql": "7d442b99acd1b89530e9844ea8afb8a063736ae185fbfd12c501ee2a0ecc34da" }
 }

@@ -4,7 +4,8 @@
  * It lives in its own public repository, because the passkey belongs to its address. It holds no secret. The request is in the link, after the `#`, so it is never sent to a server
  * by opening the page. Everything from the link or the network is written with `textContent`.
  */
-import { challengeInput, checkExpiry, mayApprove, migrationTags, parseRequest } from "./request.mjs";
+import { challengeInput, checkExpiry, migrationTags } from "./request.mjs";
+import { canApprove, countedSentence, isScript, parseApproval } from "./script-request.mjs";
 
 const POLL_MS = 45_000; // GitHub answers 60 anonymous reads an hour for one address.
 /** How long "sent" is believed before the job has taken the request. After that the button comes back. */
@@ -38,15 +39,21 @@ function show(key, title, sub, ...parts) {
   if (!first) h1.focus();
 }
 
-const STEP_NAMES = [
+const MIGRATION_STEPS = [
   ["approved", "Approved with Face ID"],
   ["merged", "Merge the change"],
   ["copied", "Save a rollback copy"],
   ["updated", "Update the database"],
 ];
-function steps(done, working) {
-  const next = working ? STEP_NAMES.findIndex(([k]) => !done[k]) : -1;
-  return el("ol", {}, ...STEP_NAMES.map(([k, name], i) => el("li", { className: done[k] ? "" : i === next ? "now" : "wait" }, name, el("span", { textContent: done[k] ? clock(done[k]) : i === next ? "Now" : "" }))));
+const SCRIPT_STEPS = [
+  ["approved", "Approved with Face ID"],
+  ["copied", "Save a rollback copy"],
+  ["ran", "Run the script and count"],
+  ["kept", "Keep the changes"],
+];
+function steps(names, done, working) {
+  const next = working ? names.findIndex(([k]) => !done[k]) : -1;
+  return el("ol", {}, ...names.map(([k, name], i) => el("li", { className: done[k] ? "" : i === next ? "now" : "wait" }, name, el("span", { textContent: done[k] ? clock(done[k]) : i === next ? "Now" : "" }))));
 }
 
 const WHY = {
@@ -54,23 +61,27 @@ const WHY = {
   "not-merged": "The change was not merged in time.",
   "not-pending": "Production is not in the state this change was written for.",
   failed: "The run failed before it reached the database.",
+  limit: "The script went past the numbers you approved, so the job undid all of it.",
 };
 
 function showStatus(request, status) {
   const where = `${request.card}, production database`;
   const key = JSON.stringify(status);
+  const stepNames = isScript(request) ? SCRIPT_STEPS : MIGRATION_STEPS;
   if (status.state === "done") {
-    return show(key, "Done", request.title, steps(status.steps, false), end(note("Nothing else is needed.")));
+    const counted = isScript(request) && status.counted ? [facts(["What was counted", countedSentence(status.counted)])] : [];
+    return show(key, "Done", request.title, steps(stepNames, status.steps, false), ...counted, end(note("Nothing else is needed.")));
   }
   if (status.state === "stopped") {
-    return show(key, "Stopped. Nothing was changed", where, facts(["Why", WHY[status.reason] ?? WHY.failed], ["What happens next", "An agent looks into it. If it needs your approval again, a new link goes on the card with what is different."]), end(note("You do not need to do anything now.")));
+    const why = status.reason === "undone" ? [] : [["Why", WHY[status.reason] ?? WHY.failed]];
+    return show(key, "Stopped. Nothing was changed", where, facts(...why, ["What happens next", "An agent looks into it. If it needs your approval again, a new link goes on the card with what is different."]), end(note("You do not need to do anything now.")));
   }
   if (status.state === "partway") {
     const made = status.made >= 0 ? `${status.made} of ${status.of} changes ${status.made === 1 ? "was" : "were"} made.` : `It is not known how many of the ${status.of} changes were made.`;
     return show(key, "Stopped part way", where, facts(["What is true now", `${made} The copy saved before the start is intact.`], ["What happens next", "An agent finds the cause. Finishing the work or going back is your decision, and it comes to you as a card."]), end(note("Nothing more runs until you decide.")));
   }
   const long = Date.now() - Date.parse(status.steps.approved) > LONG_MS;
-  return show(`${key}${long}`, "Approved. Working on it", where, steps(status.steps, !long), end(note(long ? "This is taking longer than it should. An agent looks into it, and the card says what happened." : "You can close this page. The card closes by itself when this is done.")));
+  return show(`${key}${long}`, "Approved. Working on it", where, steps(stepNames, status.steps, !long), end(note(long ? "This is taking longer than it should. An agent looks into it, and the card says what happened." : "You can close this page. The card closes by itself when this is done.")));
 }
 
 async function readStatus(config, id) {
@@ -143,18 +154,28 @@ async function approve(config, text, request, button, line) {
 
 function showWaiting(config, text, request) {
   const until = new Date(request.expires).toLocaleDateString("en-GB", { day: "numeric", month: "long" });
-  // Nothing to tap when the page cannot say what was refused. The job refuses such a request too.
-  const held = !mayApprove(request);
+  // Nothing to tap when the page cannot say what was refused or counted. The job refuses such a request too.
+  const held = !canApprove(request);
   const line = note(held ? "Close this page to do nothing." : `Close this page to do nothing. The link works until ${until}.`);
   line.setAttribute("role", "status");
   const button = el("button", { type: "button", textContent: "Approve with Face ID" });
   button.addEventListener("click", () => approve(config, text, request, button, line));
+  const script = isScript(request);
+  const rows = script
+    ? [["What changes", request.changes], ["Runs with", request.with], ["Risk", [...request.plain, `Added by the builder: ${request.risk}`]], ["How to undo it", request.undo]]
+    : [["What changes", request.changes], ["Risk", [...request.plain, `Added by the builder: ${request.risk}`]], ["How to undo it", request.undo]];
+  const details = script
+    ? [
+        `${request.script}, version ${request.commit.slice(0, 7)} on main. If the script, anything it uses or an answer above changes after this approval, nothing runs.`,
+        `Tables it may touch: ${[...request.writes, ...request.reads].sort().join(", ")}. It can reach no other.`,
+      ]
+    : [`${migrationTags(request).join(", ")}, and the two role files. If any of them changes after this approval, nothing runs.`, ...(request.check ? [`The check's own words: ${request.check}`] : [])];
   show(
     "waiting",
     request.title,
     `${request.card}, production database`,
-    facts(["What changes", request.changes], ["Risk", [...request.plain, `Added by the builder: ${request.risk}`]], ["How to undo it", request.undo]),
-    el("details", {}, el("summary", { textContent: "What exactly runs" }), ...paragraphs([`${migrationTags(request).join(", ")}, and the two role files. If any of them changes after this approval, nothing runs.`, ...(request.check ? [`The check's own words: ${request.check}`] : [])])),
+    facts(...rows),
+    el("details", {}, el("summary", { textContent: "What exactly runs" }), ...paragraphs(details)),
     held ? end(line) : end(button, line),
   );
 }
@@ -201,7 +222,7 @@ async function start() {
   let request;
   try {
     text = new TextDecoder("utf-8", { fatal: true }).decode(fromB64(location.hash.slice(1)));
-    request = parseRequest(text);
+    request = parseApproval(text);
   } catch {
     return showUnusable(null, false);
   }
